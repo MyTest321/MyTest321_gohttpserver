@@ -10,6 +10,7 @@ import (
 	"io/ioutil"
 	"log"
 	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -203,17 +204,33 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	file, header, err := req.FormFile("file")
-
-	if _, err := os.Stat(dirpath); os.IsNotExist(err) {
-		if err := os.MkdirAll(dirpath, os.ModePerm); err != nil {
-			log.Println("Create directory:", err)
-			http.Error(w, "Directory create "+err.Error(), http.StatusInternalServerError)
+	// Reject early when the target disk cannot hold the upload: the client gets
+	// a clean 507 with a readable JSON description instead of a dropped
+	// connection (browsers render that as dropzone's cryptic "0 code").
+	// Content-Length covers the file plus a small multipart overhead.
+	if req.ContentLength > 0 {
+		free := diskFreeBytes(dirpath)
+		if free > 0 && uint64(req.ContentLength)+(64<<20) > free {
+			log.Printf("Upload to %s rejected: need %s, only %s free", dirpath, humanBytes(req.ContentLength), humanBytes(int64(free)))
+			w.Header().Set("Content-Type", "application/json;charset=utf-8")
+			w.WriteHeader(http.StatusInsufficientStorage)
+			json.NewEncoder(w).Encode(map[string]interface{}{
+				"success":     false,
+				"description": fmt.Sprintf("server disk almost full: upload needs %s, only %s free on %s", humanBytes(req.ContentLength), humanBytes(int64(free)), dirpath),
+			})
 			return
 		}
 	}
 
-	if file == nil { // only mkdir
+	// Stream the multipart body instead of req.FormFile(..): FormFile parses the
+	// whole form first and spills parts >32MB into temp files under os.TempDir()
+	// (often a small tmpfs, e.g. tmpfs /tmp) — huge uploads die with ENOSPC and
+	// the client just sees a dead connection. MultipartReader pipes the file
+	// part straight to its destination: no temp copy, no size wall.
+	// NOTE: text fields (filename/unzip) are only seen BEFORE the file part.
+	mr, err := req.MultipartReader()
+	if err != nil { // not a multipart upload → plain mkdir
+		log.Println("Not a multipart upload, treat as mkdir:", err)
 		w.Header().Set("Content-Type", "application/json;charset=utf-8")
 		json.NewEncoder(w).Encode(map[string]interface{}{
 			"success":     true,
@@ -222,19 +239,55 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	if err != nil {
-		log.Println("Parse form file:", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	var (
+		filePart      *multipart.Part
+		partFilename  string
+		fieldFilename string
+		fieldUnzip    string
+	)
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			log.Println("Parse multipart:", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if part.FormName() == "file" && part.FileName() != "" {
+			filePart = part // stream in place; calling NextPart would auto-drain it
+			partFilename = part.FileName()
+			break
+		}
+		if name := part.FormName(); name == "filename" && fieldFilename == "" {
+			b, _ := ioutil.ReadAll(part)
+			fieldFilename = strings.TrimSpace(string(b))
+			continue
+		} else if name == "unzip" && fieldUnzip == "" {
+			b, _ := ioutil.ReadAll(part)
+			fieldUnzip = strings.TrimSpace(string(b))
+			continue
+		}
+		io.Copy(ioutil.Discard, part) // drain unknown parts
+	}
+
+	if filePart == nil { // no file part → only mkdir
+		w.Header().Set("Content-Type", "application/json;charset=utf-8")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":     true,
+			"destination": dirpath,
+		})
 		return
 	}
-	defer func() {
-		file.Close()
-		req.MultipartForm.RemoveAll() // Seen from go source code, req.MultipartForm not nil after call FormFile(..)
-	}()
+	defer filePart.Close()
 
-	filename := req.FormValue("filename")
+	filename := fieldFilename
 	if filename == "" {
-		filename = header.Filename
+		filename = req.URL.Query().Get("filename") // query param fallback (old FormValue behavior)
+	}
+	if filename == "" {
+		filename = partFilename
 	}
 	if err := checkFilename(filename); err != nil {
 		http.Error(w, err.Error(), http.StatusForbidden)
@@ -243,17 +296,6 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 
 	dstPath := filepath.Join(dirpath, filename)
 
-	// Large file (>32MB) will store in tmp directory
-	// The quickest operation is call os.Move instead of os.Copy
-	// Note: it seems not working well, os.Rename might be failed
-
-	var copyErr error
-	// if osFile, ok := file.(*os.File); ok && fileExists(osFile.Name()) {
-	// 	tmpUploadPath := osFile.Name()
-	// 	osFile.Close() // Windows can not rename opened file
-	// 	log.Printf("Move %s -> %s", tmpUploadPath, dstPath)
-	// 	copyErr = os.Rename(tmpUploadPath, dstPath)
-	// } else {
 	dst, err := os.Create(dstPath)
 	if err != nil {
 		log.Println("Create file:", err)
@@ -261,22 +303,25 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		return
 	}
 
-	// Note: very large size file might cause poor performance
-	// _, copyErr = io.Copy(dst, file)
 	buf := s.bufPool.Get().([]byte)
 	defer s.bufPool.Put(buf)
-	_, copyErr = io.CopyBuffer(dst, file, buf)
+	_, copyErr := io.CopyBuffer(dst, filePart, buf)
 	dst.Close()
-	// }
 	if copyErr != nil {
-		log.Println("Handle upload file:", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		log.Println("Handle upload file:", copyErr)
+		os.Remove(dstPath) // don't keep a truncated file from a failed upload
+		w.Header().Set("Content-Type", "application/json;charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":     false,
+			"description": "Handle upload file: " + copyErr.Error(),
+		})
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json;charset=utf-8")
 
-	if req.FormValue("unzip") == "true" {
+	if fieldUnzip == "true" || req.URL.Query().Get("unzip") == "true" {
 		err = unzipFile(dstPath, dirpath)
 		os.Remove(dstPath)
 		message := "success"
@@ -294,6 +339,18 @@ func (s *HTTPStaticServer) hUploadOrMkdir(w http.ResponseWriter, req *http.Reque
 		"success":     true,
 		"destination": dstPath,
 	})
+}
+
+// humanBytes renders a byte count for an error message (e.g. "15.46 GiB").
+func humanBytes(n int64) string {
+	switch {
+	case n >= 1<<30:
+		return fmt.Sprintf("%.2f GiB", float64(n)/(1<<30))
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
 }
 
 type FileJSONInfo struct {
@@ -548,7 +605,10 @@ func (c *AccessConf) canUploadByToken(token string) bool {
 }
 
 func (c *AccessConf) canUpload(r *http.Request) bool {
-	token := r.FormValue("token")
+	// NOT r.FormValue("token"): on a multipart upload it would parse the whole
+	// form and buffer large parts into temp files, breaking MultipartReader
+	// streaming. Tokens are read from the query string instead.
+	token := r.URL.Query().Get("token")
 	if token != "" {
 		return c.canUploadByToken(token)
 	}

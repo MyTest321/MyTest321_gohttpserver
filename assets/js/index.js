@@ -132,6 +132,22 @@ var vm = new Vue({
         this.on("uploadprogress", function (file, progress) {
           // console.log("File progress", progress);
         });
+        this.on("error", function (file, message, xhr) {
+          // Prefer a readable cause over dropzone's generic
+          // "Server responded with {{statusCode}} code." line.
+          if (typeof message !== "string" || message.indexOf("responded with") === -1) return; // client-side error (e.g. too big) — keep it
+          var el = file.previewElement && file.previewElement.querySelector("[data-dz-errormessage]");
+          if (!el) return;
+          if (xhr && xhr.responseText) {
+            try {
+              var ret = JSON.parse(xhr.responseText);
+              if (ret.description) { el.textContent = ret.description; return; }
+            } catch (e) { /* not JSON — show it raw */ }
+            el.textContent = xhr.responseText.replace(/\s+$/, "");
+            return;
+          }
+          el.textContent = "Upload failed: connection lost before the server replied (check server disk space and connection).";
+        });
         this.on("complete", function (file) {
           console.log("reload file list")
           loadFileList()
