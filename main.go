@@ -52,6 +52,7 @@ type Configure struct {
 	} `yaml:"auth"`
 	DeepPathMaxDepth int  `yaml:"deep-path-max-depth"`
 	NoIndex          bool `yaml:"no-index"`
+	MaxFilesize      int  `yaml:"max-filesize"`
 }
 
 type httpLogger struct{}
@@ -104,6 +105,7 @@ func parseFlags() error {
 	gcfg.Title = "Go HTTP File Server"
 	gcfg.DeepPathMaxDepth = 5
 	gcfg.NoIndex = false
+	gcfg.MaxFilesize = 10240
 
 	kingpin.HelpFlag.Short('h')
 	kingpin.Version(versionMessage())
@@ -127,6 +129,7 @@ func parseFlags() error {
 	kingpin.Flag("google-tracker-id", "set to empty to disable it").StringVar(&gcfg.GoogleTrackerID)
 	kingpin.Flag("deep-path-max-depth", "set to -1 to not combine dirs").IntVar(&gcfg.DeepPathMaxDepth)
 	kingpin.Flag("no-index", "disable indexing").BoolVar(&gcfg.NoIndex)
+	kingpin.Flag("max-filesize", "web-UI upload cap in MiB, enforced by the browser (dropzone maxFilesize)").IntVar(&gcfg.MaxFilesize)
 
 	kingpin.Parse() // first parse conf
 
@@ -260,7 +263,7 @@ func main() {
 		})
 	}
 
-	router.PathPrefix("/-/assets/").Handler(http.StripPrefix(gcfg.Prefix+"/-/", http.FileServer(Assets)))
+	router.PathPrefix("/-/assets/").Handler(http.StripPrefix(gcfg.Prefix+"/-/", indexJsInject(http.FileServer(Assets))))
 	router.HandleFunc("/-/sysinfo", func(w http.ResponseWriter, r *http.Request) {
 		data, _ := json.Marshal(map[string]interface{}{
 			"version": VERSION,
