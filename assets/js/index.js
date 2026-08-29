@@ -126,7 +126,7 @@ var vm = new Vue({
     })
     this.myDropzone = new Dropzone("#upload-form", {
       paramName: "file",
-      maxFilesize: 1048576,
+      maxFilesize: 10240,
       addRemoveLinks: true,
       init: function () {
         this.on("uploadprogress", function (file, progress) {
