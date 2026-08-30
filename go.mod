@@ -1,4 +1,4 @@
-module github.com/codeskyblue/gohttpserver
+module github.com/MyTest321/MyTest321_gohttpserver
 
 go 1.16
 
